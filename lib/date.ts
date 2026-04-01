@@ -43,3 +43,35 @@ export function getGreeting(date = new Date(), timeZone = APP_TIME_ZONE) {
 
   return "Good evening";
 }
+
+export function getRelativeTimeLabel(dateString: string, timeZone = APP_TIME_ZONE) {
+  const target = new Date(dateString);
+  const todayKey = getTodayKey(timeZone);
+  const yesterdayKey = getYesterdayKey(timeZone);
+
+  if (getDateKey(target, timeZone) === todayKey) {
+    return "today";
+  }
+
+  if (getDateKey(target, timeZone) === yesterdayKey) {
+    return "yesterday";
+  }
+
+  const now = new Date();
+  const diffMs = Math.max(0, now.getTime() - target.getTime());
+  const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+
+  if (diffDays <= 6) {
+    return `${diffDays} days ago`;
+  }
+
+  if (diffDays <= 13) {
+    return "this week";
+  }
+
+  if (diffDays <= 45) {
+    return "this month";
+  }
+
+  return "earlier";
+}

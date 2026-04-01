@@ -40,6 +40,11 @@ export default async function HomePage() {
           <p className="text-[11px] uppercase tracking-[0.32em] text-[var(--text-muted)]">
             Home
           </p>
+          {summary.currentStreak > 0 ? (
+            <p className="text-[0.72rem] uppercase tracking-[0.22em] text-[var(--text-muted)]">
+              Day {summary.currentStreak}
+            </p>
+          ) : null}
           <h1 className="serif-display text-[2.35rem] leading-[0.98] text-[var(--text-primary)]">
             {summary.greeting}, {summary.user.name ?? "there"}.
           </h1>

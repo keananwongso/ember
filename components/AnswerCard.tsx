@@ -2,13 +2,6 @@
 
 import type { FeedItem } from "@/lib/types";
 
-function formatStamp(dateString: string) {
-  return new Intl.DateTimeFormat("en-US", {
-    month: "short",
-    day: "numeric",
-  }).format(new Date(dateString));
-}
-
 function FlameIcon({ active }: { active: boolean }) {
   return (
     <svg
@@ -32,6 +25,7 @@ type AnswerCardProps = {
   isWorking?: boolean;
   onToggleResonance?: (answerId: string, nextValue: boolean) => void;
   onStartThread?: (answerId: string) => void;
+  onReport?: (answerId: string) => void;
 };
 
 export function AnswerCard({
@@ -42,6 +36,7 @@ export function AnswerCard({
   isWorking = false,
   onToggleResonance,
   onStartThread,
+  onReport,
 }: AnswerCardProps) {
   return (
     <article className="surface-card rounded-[30px] px-5 py-5">
@@ -50,7 +45,7 @@ export function AnswerCard({
           {item.questionBody}
         </p>
         <span className="text-[0.6rem] uppercase tracking-[0.24em] text-[var(--text-muted)]">
-          {formatStamp(item.createdAt)}
+          {item.createdLabel}
         </span>
       </div>
 
@@ -73,18 +68,30 @@ export function AnswerCard({
           <span>{item.resonanceCount} felt this</span>
         </button>
 
-        <span className="text-[0.66rem] leading-5 text-[var(--text-muted)]">
-          Anonymous, same campus
-        </span>
+        <div className="flex items-center gap-3">
+          {onReport ? (
+            <button
+              type="button"
+              className="text-[0.62rem] uppercase tracking-[0.24em] text-[var(--text-muted)] transition hover:text-[var(--accent)]"
+              onClick={() => onReport(item.id)}
+              disabled={disableActions || isWorking}
+            >
+              Report
+            </button>
+          ) : null}
+          <span className="text-[0.66rem] leading-5 text-[var(--text-muted)]">
+            Anonymous, same campus
+          </span>
+        </div>
       </div>
 
       {!hideThreadCta && item.canStartThread && onStartThread ? (
         <div className="mt-5 rounded-[24px] border border-[rgba(200,169,110,0.24)] bg-[rgba(200,169,110,0.08)] px-4 py-4">
           <p className="serif-display text-[1.15rem] text-[var(--text-primary)]">
-            You keep finding each other.
+            You found each other.
           </p>
           <p className="mt-2 text-[0.72rem] leading-6 text-[var(--text-secondary)]">
-            Resonance has brought you back to the same voice at least three times.
+            Both of you have already resonated with each other's words. That is the only way a thread opens.
           </p>
           <button
             type="button"

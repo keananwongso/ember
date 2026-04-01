@@ -65,6 +65,32 @@ export function DiscoverFeed({
     }
   };
 
+  const reportAnswer = async (answerId: string) => {
+    setError("");
+    setActiveId(answerId);
+
+    try {
+      const response = await fetch(`/api/answers/${answerId}/report`, {
+        method: "POST",
+      });
+      const payload = (await response.json()) as {
+        error?: string;
+      };
+
+      if (!response.ok) {
+        throw new Error(payload.error ?? "Unable to report this answer.");
+      }
+
+      setItems((current) => current.filter((item) => item.id !== answerId));
+    } catch (caughtError) {
+      setError(
+        caughtError instanceof Error ? caughtError.message : "Unable to report this answer.",
+      );
+    } finally {
+      setActiveId(null);
+    }
+  };
+
   const startThread = async (answerId: string) => {
     setError("");
     setActiveId(answerId);
@@ -138,6 +164,7 @@ export function DiscoverFeed({
           isWorking={activeId === item.id}
           onToggleResonance={toggleResonance}
           onStartThread={startThread}
+          onReport={reportAnswer}
         />
       ))}
 

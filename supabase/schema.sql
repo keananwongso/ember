@@ -5,6 +5,9 @@ create table if not exists public.users (
   email text unique not null,
   name text,
   university text not null default 'UBC',
+  current_streak integer not null default 0,
+  last_answered_at timestamptz,
+  welcome_seen_at timestamptz,
   created_at timestamptz not null default timezone('utc', now())
 );
 
@@ -23,6 +26,9 @@ create table if not exists public.answers (
   ai_response text,
   is_anonymous boolean not null default true,
   university text not null default 'UBC',
+  reported_count integer not null default 0,
+  is_hidden boolean not null default false,
+  seed_answers boolean not null default false,
   created_at timestamptz not null default timezone('utc', now())
 );
 
@@ -70,11 +76,72 @@ create table if not exists public.thread_messages (
   thread_id uuid not null references public.threads(id) on delete cascade,
   sender_id uuid not null references public.users(id) on delete cascade,
   body text not null,
+  reported_count integer not null default 0,
+  is_hidden boolean not null default false,
   created_at timestamptz not null default timezone('utc', now())
 );
 
 create index if not exists thread_messages_thread_id_idx
   on public.thread_messages(thread_id, created_at desc);
+
+create table if not exists public.crisis_logs (
+  id uuid primary key default gen_random_uuid(),
+  answer_hash text not null,
+  created_at timestamptz not null default timezone('utc', now())
+);
+
+create table if not exists public.answer_reports (
+  id uuid primary key default gen_random_uuid(),
+  answer_id uuid not null references public.answers(id) on delete cascade,
+  user_id uuid not null references public.users(id) on delete cascade,
+  created_at timestamptz not null default timezone('utc', now()),
+  unique(answer_id, user_id)
+);
+
+create table if not exists public.thread_message_reports (
+  id uuid primary key default gen_random_uuid(),
+  thread_message_id uuid not null references public.thread_messages(id) on delete cascade,
+  user_id uuid not null references public.users(id) on delete cascade,
+  created_at timestamptz not null default timezone('utc', now()),
+  unique(thread_message_id, user_id)
+);
+
+create index if not exists answer_reports_answer_id_idx
+  on public.answer_reports(answer_id);
+create index if not exists answer_reports_user_id_idx
+  on public.answer_reports(user_id);
+create index if not exists thread_message_reports_message_id_idx
+  on public.thread_message_reports(thread_message_id);
+create index if not exists thread_message_reports_user_id_idx
+  on public.thread_message_reports(user_id);
+
+create table if not exists public.answer_response_ratings (
+  id uuid primary key default gen_random_uuid(),
+  answer_id uuid not null references public.answers(id) on delete cascade,
+  user_id uuid not null references public.users(id) on delete cascade,
+  rating integer not null check (rating in (-1, 1)),
+  created_at timestamptz not null default timezone('utc', now()),
+  unique(answer_id, user_id)
+);
+
+create index if not exists answer_response_ratings_answer_id_idx
+  on public.answer_response_ratings(answer_id);
+create index if not exists answer_response_ratings_user_id_idx
+  on public.answer_response_ratings(user_id);
+
+alter table public.users
+  add column if not exists current_streak integer not null default 0,
+  add column if not exists last_answered_at timestamptz,
+  add column if not exists welcome_seen_at timestamptz;
+
+alter table public.answers
+  add column if not exists reported_count integer not null default 0,
+  add column if not exists is_hidden boolean not null default false,
+  add column if not exists seed_answers boolean not null default false;
+
+alter table public.thread_messages
+  add column if not exists reported_count integer not null default 0,
+  add column if not exists is_hidden boolean not null default false;
 
 create or replace function public.handle_auth_user()
 returns trigger
@@ -110,6 +177,10 @@ alter table public.answers enable row level security;
 alter table public.resonances enable row level security;
 alter table public.threads enable row level security;
 alter table public.thread_messages enable row level security;
+alter table public.crisis_logs enable row level security;
+alter table public.answer_reports enable row level security;
+alter table public.thread_message_reports enable row level security;
+alter table public.answer_response_ratings enable row level security;
 
 drop policy if exists "users_select_self" on public.users;
 create policy "users_select_self"
@@ -142,6 +213,7 @@ on public.answers
 for select
 using (
   auth.role() = 'authenticated'
+  and answers.is_hidden = false
   and exists (
     select 1
     from public.users viewer
@@ -219,6 +291,8 @@ create policy "thread_messages_select_participants"
 on public.thread_messages
 for select
 using (
+  thread_messages.is_hidden = false
+  and
   exists (
     select 1
     from public.threads thread
@@ -240,6 +314,49 @@ with check (
       and auth.uid() in (thread.initiator_id, thread.recipient_id)
   )
 );
+
+drop policy if exists "answer_reports_select_self" on public.answer_reports;
+create policy "answer_reports_select_self"
+on public.answer_reports
+for select
+using (auth.uid() = user_id);
+
+drop policy if exists "answer_reports_insert_self" on public.answer_reports;
+create policy "answer_reports_insert_self"
+on public.answer_reports
+for insert
+with check (auth.uid() = user_id);
+
+drop policy if exists "thread_message_reports_select_self" on public.thread_message_reports;
+create policy "thread_message_reports_select_self"
+on public.thread_message_reports
+for select
+using (auth.uid() = user_id);
+
+drop policy if exists "thread_message_reports_insert_self" on public.thread_message_reports;
+create policy "thread_message_reports_insert_self"
+on public.thread_message_reports
+for insert
+with check (auth.uid() = user_id);
+
+drop policy if exists "answer_response_ratings_select_self" on public.answer_response_ratings;
+create policy "answer_response_ratings_select_self"
+on public.answer_response_ratings
+for select
+using (auth.uid() = user_id);
+
+drop policy if exists "answer_response_ratings_insert_self" on public.answer_response_ratings;
+create policy "answer_response_ratings_insert_self"
+on public.answer_response_ratings
+for insert
+with check (auth.uid() = user_id);
+
+drop policy if exists "answer_response_ratings_update_self" on public.answer_response_ratings;
+create policy "answer_response_ratings_update_self"
+on public.answer_response_ratings
+for update
+using (auth.uid() = user_id)
+with check (auth.uid() = user_id);
 
 insert into public.questions (body, sequence_order)
 values

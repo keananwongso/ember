@@ -1,6 +1,12 @@
-import { generateAiResponse } from "@/lib/claude";
-import { getGreeting, getTodayKey, getYesterdayKey, isSameLocalDate } from "@/lib/date";
+import { getGreeting, getRelativeTimeLabel, getTodayKey, getYesterdayKey, isSameLocalDate } from "@/lib/date";
 import { DEFAULT_UNIVERSITY, questions as fallbackQuestions } from "@/lib/questions";
+import {
+  getAiResponsePayload,
+  getCrisisPayload,
+  moderateContent,
+  MODERATION_BLOCK_MESSAGE,
+  UserFacingError,
+} from "@/lib/safety";
 import {
   createServiceRoleClient,
   type ServiceClient,
@@ -19,6 +25,9 @@ import type {
 } from "@/lib/types";
 
 type RawAnswerRow = AnswerRecord & {
+  reported_count?: number;
+  is_hidden?: boolean;
+  seed_answers?: boolean;
   question?: QuestionRecord | QuestionRecord[] | null;
 };
 
@@ -37,6 +46,8 @@ type RawThreadMessageRow = {
   thread_id: string;
   sender_id: string;
   body: string;
+  reported_count?: number;
+  is_hidden?: boolean;
   created_at: string;
 };
 
@@ -72,6 +83,26 @@ function snippetText(body: string, limit = 92) {
   }
 
   return `${trimmed.slice(0, limit - 3).trimEnd()}...`;
+}
+
+function getStableSortScore(seed: string) {
+  let hash = 0;
+
+  for (let index = 0; index < seed.length; index += 1) {
+    hash = (hash * 31 + seed.charCodeAt(index)) >>> 0;
+  }
+
+  return hash;
+}
+
+function sortFeedRows(rows: RawAnswerRow[]) {
+  const todaySeed = getTodayKey();
+
+  return [...rows].sort((left, right) => {
+    const leftScore = getStableSortScore(`${todaySeed}:${left.id}`);
+    const rightScore = getStableSortScore(`${todaySeed}:${right.id}`);
+    return rightScore - leftScore;
+  });
 }
 
 function getFirstName(name: string | null, email: string) {
@@ -176,6 +207,178 @@ async function getLatestAnswer(service: ServiceClient, viewerId: string) {
   return ((data ?? [])[0] as RawAnswerRow | undefined) ?? null;
 }
 
+async function getAnswerResponseRating(
+  service: ServiceClient,
+  answerId: string,
+  userId: string,
+) {
+  const { data, error } = await service
+    .from("answer_response_ratings")
+    .select("rating")
+    .eq("answer_id", answerId)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (error) {
+    throw error;
+  }
+
+  return data?.rating === 1 || data?.rating === -1 ? (data.rating as -1 | 1) : null;
+}
+
+async function updateUserStreakAfterAnswer(service: ServiceClient, userId: string) {
+  const { data, error } = await service
+    .from("users")
+    .select("current_streak, last_answered_at")
+    .eq("id", userId)
+    .single();
+
+  if (error) {
+    throw error;
+  }
+
+  const lastAnsweredAt = data.last_answered_at as string | null;
+  let nextStreak = 1;
+
+  if (lastAnsweredAt && isSameLocalDate(lastAnsweredAt, getTodayKey())) {
+    nextStreak = data.current_streak ?? 1;
+  } else if (lastAnsweredAt && isSameLocalDate(lastAnsweredAt, getYesterdayKey())) {
+    nextStreak = (data.current_streak ?? 0) + 1;
+  }
+
+  const nowIso = new Date().toISOString();
+  const { error: updateError } = await service
+    .from("users")
+    .update({
+      current_streak: nextStreak,
+      last_answered_at: nowIso,
+    })
+    .eq("id", userId);
+
+  if (updateError) {
+    throw updateError;
+  }
+
+  return {
+    currentStreak: nextStreak,
+    lastAnsweredAt: nowIso,
+  };
+}
+
+function getEffectiveCurrentStreak(profile: AppUser) {
+  if (!profile.last_answered_at) {
+    return 0;
+  }
+
+  if (
+    isSameLocalDate(profile.last_answered_at, getTodayKey()) ||
+    isSameLocalDate(profile.last_answered_at, getYesterdayKey())
+  ) {
+    return profile.current_streak ?? 0;
+  }
+
+  return 0;
+}
+
+async function logCrisisPayload(service: ServiceClient, answerHash: string) {
+  await service.from("crisis_logs").insert({
+    answer_hash: answerHash,
+  });
+}
+
+async function getMutualResonanceAuthorIds(service: ServiceClient, viewerId: string) {
+  const [{ data: viewerResonances, error: viewerResonancesError }, { data: viewerAnswers, error: viewerAnswersError }] =
+    await Promise.all([
+      service.from("resonances").select("answer_id").eq("user_id", viewerId),
+      service.from("answers").select("id").eq("user_id", viewerId),
+    ]);
+
+  if (viewerResonancesError) {
+    throw viewerResonancesError;
+  }
+
+  if (viewerAnswersError) {
+    throw viewerAnswersError;
+  }
+
+  const resonatedAnswerIds = (viewerResonances ?? []).map((row) => row.answer_id);
+  const viewerAnswerIds = (viewerAnswers ?? []).map((row) => row.id);
+
+  if (resonatedAnswerIds.length === 0 || viewerAnswerIds.length === 0) {
+    return new Set<string>();
+  }
+
+  const [{ data: resonatedAnswers, error: resonatedAnswersError }, { data: receivedResonances, error: receivedResonancesError }] =
+    await Promise.all([
+      service.from("answers").select("id, user_id").in("id", resonatedAnswerIds),
+      service.from("resonances").select("user_id, answer_id").in("answer_id", viewerAnswerIds),
+    ]);
+
+  if (resonatedAnswersError) {
+    throw resonatedAnswersError;
+  }
+
+  if (receivedResonancesError) {
+    throw receivedResonancesError;
+  }
+
+  const viewerReachedAuthors = new Set((resonatedAnswers ?? []).map((row) => row.user_id));
+  const authorsWhoReachedViewer = new Set((receivedResonances ?? []).map((row) => row.user_id));
+
+  return new Set(
+    Array.from(viewerReachedAuthors).filter((authorId) => authorsWhoReachedViewer.has(authorId)),
+  );
+}
+
+async function getFeedRows(service: ServiceClient, profile: AppUser) {
+  const baseSelection =
+    "id, user_id, question_id, body, ai_response, is_anonymous, university, created_at, reported_count, is_hidden, seed_answers, question:questions(id, body, sequence_order)";
+
+  const { data: realRows, error: realRowsError } = await service
+    .from("answers")
+    .select(baseSelection)
+    .eq("university", profile.university)
+    .neq("user_id", profile.id)
+    .eq("is_hidden", false)
+    .eq("seed_answers", false)
+    .limit(120);
+
+  if (realRowsError) {
+    throw realRowsError;
+  }
+
+  const visibleRealRows = ((realRows as RawAnswerRow[] | null) ?? []).filter(
+    (row) => !row.is_hidden,
+  );
+  const realCount = visibleRealRows.length;
+
+  if (realCount >= 15) {
+    return sortFeedRows(visibleRealRows);
+  }
+
+  const { data: seedRows, error: seedRowsError } = await service
+    .from("answers")
+    .select(baseSelection)
+    .in("university", [profile.university, DEFAULT_UNIVERSITY])
+    .eq("is_hidden", false)
+    .eq("seed_answers", true)
+    .limit(120);
+
+  if (seedRowsError) {
+    throw seedRowsError;
+  }
+
+  const realIds = new Set(visibleRealRows.map((row) => row.id));
+  const mergedRows = [
+    ...visibleRealRows,
+    ...(((seedRows as RawAnswerRow[] | null) ?? []).filter(
+      (row) => !row.is_hidden && !realIds.has(row.id),
+    )),
+  ];
+
+  return sortFeedRows(mergedRows);
+}
+
 export async function getQuestionStateForProfile(
   profile: AppUser,
 ): Promise<QuestionState> {
@@ -186,12 +389,18 @@ export async function getQuestionStateForProfile(
     const latestQuestion = getQuestionRelation(latestAnswer.question);
 
     if (isSameLocalDate(latestAnswer.created_at, getTodayKey())) {
+      const crisisPayload = getCrisisPayload(latestAnswer.body);
+      const responseRating = await getAnswerResponseRating(service, latestAnswer.id, profile.id);
+
       return {
         status: "answered",
         question: latestQuestion,
         answer: {
           ...latestAnswer,
           question: latestQuestion,
+          crisis: Boolean(crisisPayload),
+          crisisResources: crisisPayload?.resources ?? [],
+          responseRating,
           resonanceCount: await countResonances(service, latestAnswer.id),
         },
       };
@@ -239,6 +448,7 @@ export async function createAnswerForProfile({
 }) {
   const service = createServiceRoleClient();
   const questionState = await getQuestionStateForProfile(profile);
+  const trimmedBody = body.trim();
 
   if (questionState.status === "answered") {
     throw new Error("Today's question has already been answered.");
@@ -259,20 +469,35 @@ export async function createAnswerForProfile({
     throw new Error("Questions are not seeded in Supabase yet.");
   }
 
-  const reflection =
-    aiResponse?.trim() ||
-    (await generateAiResponse({
-      answerBody: body,
-      questionBody: resolvedQuestion.body,
-    }));
+  const moderation = await moderateContent(trimmedBody);
+
+  if (!moderation.safe) {
+    throw new UserFacingError(MODERATION_BLOCK_MESSAGE, 400);
+  }
+
+  const aiPayload =
+    aiResponse?.trim()
+      ? getCrisisPayload(trimmedBody) ?? {
+          response: aiResponse.trim(),
+          crisis: false as const,
+          resources: [],
+        }
+      : await getAiResponsePayload({
+          answerBody: trimmedBody,
+          questionBody: resolvedQuestion.body,
+        });
+
+  if (aiPayload.crisis) {
+    await logCrisisPayload(service, aiPayload.answerHash);
+  }
 
   const { data, error } = await service
     .from("answers")
     .insert({
       user_id: profile.id,
       question_id: resolvedQuestion.id,
-      body: body.trim(),
-      ai_response: reflection,
+      body: trimmedBody,
+      ai_response: aiPayload.response,
       is_anonymous: true,
       university: profile.university || DEFAULT_UNIVERSITY,
     })
@@ -286,10 +511,14 @@ export async function createAnswerForProfile({
   }
 
   const insertedAnswer = data as RawAnswerRow;
+  await updateUserStreakAfterAnswer(service, profile.id);
 
   return {
     ...insertedAnswer,
     question: getQuestionRelation(insertedAnswer.question),
+    crisis: aiPayload.crisis,
+    crisisResources: aiPayload.resources,
+    responseRating: null,
     resonanceCount: 0,
   };
 }
@@ -304,29 +533,13 @@ export async function getFeedForProfile(
   const service = createServiceRoleClient();
   const limit = options?.limit ?? 9;
   const offset = options?.offset ?? 0;
-  const requestedCount = limit + 1;
-  const start = offset;
-  const end = offset + requestedCount - 1;
-
-  const { data, error } = await service
-    .from("answers")
-    .select(
-      "id, user_id, question_id, body, ai_response, is_anonymous, university, created_at, question:questions(id, body, sequence_order)",
-    )
-    .eq("university", profile.university)
-    .neq("user_id", profile.id)
-    .order("created_at", { ascending: false })
-    .range(start, end);
-
-  if (error) {
-    throw error;
-  }
-
-  const rows = (data as RawAnswerRow[] | null) ?? [];
-  const hasMore = rows.length > limit;
-  const pageRows = rows.slice(0, limit);
+  const rows = await getFeedRows(service, profile);
+  const pagedRows = rows.slice(offset, offset + limit + 1);
+  const hasMore = pagedRows.length > limit;
+  const pageRows = pagedRows.slice(0, limit);
   const answerIds = pageRows.map((row) => row.id);
   const authorCounts = await getPairResonanceCountMap(service, profile.id);
+  const mutualAuthorIds = await getMutualResonanceAuthorIds(service, profile.id);
 
   const resonanceMap: Record<string, number> = {};
   const resonatedSet = new Set<string>();
@@ -369,11 +582,11 @@ export async function getFeedForProfile(
       questionBody: question?.body ?? "A question from earlier in the ember bank.",
       body: row.body,
       aiResponse: row.ai_response,
-      createdAt: row.created_at,
+      createdLabel: getRelativeTimeLabel(row.created_at),
       resonanceCount: resonanceMap[row.id] ?? 0,
       hasResonated: resonatedSet.has(row.id),
       pairResonanceCount,
-      canStartThread: pairResonanceCount >= 3,
+      canStartThread: mutualAuthorIds.has(row.user_id),
     };
   });
 
@@ -471,11 +684,62 @@ export async function getHomeSummary(profile: AppUser): Promise<HomeSummary> {
   return {
     user: profile,
     greeting: getGreeting(),
+    currentStreak: getEffectiveCurrentStreak(profile),
     yesterdayResonanceCount: yesterdayAnswer
       ? await countResonances(service, yesterdayAnswer.id)
       : 0,
     nextQuestion: questionState.question,
     feedPreview: items,
+  };
+}
+
+export async function rateAnswerResponseForProfile({
+  profile,
+  answerId,
+  rating,
+}: {
+  profile: AppUser;
+  answerId: string;
+  rating: -1 | 1;
+}) {
+  const service = createServiceRoleClient();
+  const { data: answer, error: answerError } = await service
+    .from("answers")
+    .select("id, user_id, ai_response")
+    .eq("id", answerId)
+    .single();
+
+  if (answerError) {
+    throw answerError;
+  }
+
+  if (answer.user_id !== profile.id) {
+    throw new UserFacingError("You can only rate your own response.", 400);
+  }
+
+  if (!answer.ai_response?.trim()) {
+    throw new UserFacingError("There is no AI response to rate yet.", 400);
+  }
+
+  const { error } = await service.from("answer_response_ratings").upsert(
+    {
+      answer_id: answerId,
+      user_id: profile.id,
+      rating,
+    },
+    {
+      onConflict: "answer_id,user_id",
+      ignoreDuplicates: false,
+    },
+  );
+
+  if (error) {
+    throw error;
+  }
+
+  return {
+    answerId,
+    responseRating: rating,
   };
 }
 
@@ -519,10 +783,13 @@ export async function createThreadForProfile(profile: AppUser, answerId: string)
     throw new Error("That answer belongs to another campus.");
   }
 
-  const authorCounts = await getPairResonanceCountMap(service, profile.id);
+  const mutualAuthorIds = await getMutualResonanceAuthorIds(service, profile.id);
 
-  if ((authorCounts[answer.user_id] ?? 0) < 3) {
-    throw new Error("A thread unlocks after three resonances with the same person.");
+  if (!mutualAuthorIds.has(answer.user_id)) {
+    throw new UserFacingError(
+      "Threads open only after both of you have resonated with each other's answers.",
+      400,
+    );
   }
 
   const { data: existingThreads, error: existingThreadsError } = await service
@@ -584,15 +851,21 @@ export async function getThreadsForProfile(
   const threadIds = threads.map((thread) => thread.id);
 
   const [{ data: answers }, { data: messages }] = await Promise.all([
-    service.from("answers").select("id, body").in("id", answerIds),
+    service.from("answers").select("id, body, is_hidden").in("id", answerIds),
     service
       .from("thread_messages")
-      .select("id, thread_id, sender_id, body, created_at")
+      .select("id, thread_id, sender_id, body, created_at, is_hidden")
       .in("thread_id", threadIds)
+      .eq("is_hidden", false)
       .order("created_at", { ascending: false }),
   ]);
 
-  const answerMap = new Map((answers ?? []).map((answer) => [answer.id, answer.body]));
+  const answerMap = new Map(
+    (answers ?? []).map((answer) => [
+      answer.id,
+      answer.is_hidden ? "This answer is unavailable right now." : answer.body,
+    ]),
+  );
   const latestMessageMap = new Map<string, RawThreadMessageRow>();
 
   (messages as RawThreadMessageRow[] | null)?.forEach((message) => {
@@ -645,11 +918,12 @@ export async function getThreadDetailForProfile(
     thread.initiator_id === profile.id ? thread.recipient_id : thread.initiator_id;
 
   const [{ data: answer }, { data: messages }, { data: otherUser }] = await Promise.all([
-    service.from("answers").select("body").eq("id", thread.answer_id).single(),
+    service.from("answers").select("body, is_hidden").eq("id", thread.answer_id).single(),
     service
       .from("thread_messages")
-      .select("id, thread_id, sender_id, body, created_at")
+      .select("id, thread_id, sender_id, body, created_at, is_hidden")
       .eq("thread_id", threadId)
+      .eq("is_hidden", false)
       .order("created_at", { ascending: true }),
     deriveRevealState(thread, profile.id) === "revealed"
       ? service.from("users").select("name").eq("id", otherUserId).single()
@@ -668,7 +942,12 @@ export async function getThreadDetailForProfile(
 
   return {
     id: thread.id,
-    answerSnippet: snippetText(answer?.body ?? "An answer sparked this conversation.", 130),
+    answerSnippet: snippetText(
+      answer?.is_hidden
+        ? "This answer is unavailable right now."
+        : (answer?.body ?? "An answer sparked this conversation."),
+      130,
+    ),
     messages: messageItems,
     revealState: deriveRevealState(thread, profile.id),
     revealedName:
@@ -709,6 +988,12 @@ export async function createThreadMessageForProfile({
     throw new Error("Message body is required.");
   }
 
+  const moderation = await moderateContent(trimmedBody);
+
+  if (!moderation.safe) {
+    throw new UserFacingError(MODERATION_BLOCK_MESSAGE, 400);
+  }
+
   const { data, error } = await service
     .from("thread_messages")
     .insert({
@@ -731,6 +1016,146 @@ export async function createThreadMessageForProfile({
     body: message.body,
     createdAt: message.created_at,
     isMine: true,
+  };
+}
+
+export async function reportAnswerForProfile(profile: AppUser, answerId: string) {
+  const service = createServiceRoleClient();
+  const { data: answer, error: answerError } = await service
+    .from("answers")
+    .select("id, user_id, university")
+    .eq("id", answerId)
+    .single();
+
+  if (answerError) {
+    throw answerError;
+  }
+
+  if (answer.user_id === profile.id) {
+    throw new UserFacingError("You can't report your own answer.", 400);
+  }
+
+  if (answer.university !== profile.university) {
+    throw new UserFacingError("That answer belongs to another campus.", 400);
+  }
+
+  const { error: reportError } = await service.from("answer_reports").upsert(
+    {
+      answer_id: answerId,
+      user_id: profile.id,
+    },
+    {
+      onConflict: "answer_id,user_id",
+      ignoreDuplicates: false,
+    },
+  );
+
+  if (reportError) {
+    throw reportError;
+  }
+
+  const { count, error: countError } = await service
+    .from("answer_reports")
+    .select("*", { head: true, count: "exact" })
+    .eq("answer_id", answerId);
+
+  if (countError) {
+    throw countError;
+  }
+
+  const reportedCount = count ?? 0;
+  const shouldHide = reportedCount >= 3;
+  const { error: updateError } = await service
+    .from("answers")
+    .update({
+      reported_count: reportedCount,
+      is_hidden: shouldHide,
+    })
+    .eq("id", answerId);
+
+  if (updateError) {
+    throw updateError;
+  }
+
+  return {
+    answerId,
+    reportedCount,
+    isHidden: shouldHide,
+  };
+}
+
+export async function reportThreadMessageForProfile(profile: AppUser, messageId: string) {
+  const service = createServiceRoleClient();
+  const { data: message, error: messageError } = await service
+    .from("thread_messages")
+    .select("id, sender_id, thread_id")
+    .eq("id", messageId)
+    .single();
+
+  if (messageError) {
+    throw messageError;
+  }
+
+  if (message.sender_id === profile.id) {
+    throw new UserFacingError("You can't report your own message.", 400);
+  }
+
+  const { data: thread, error: threadError } = await service
+    .from("threads")
+    .select("initiator_id, recipient_id")
+    .eq("id", message.thread_id)
+    .single();
+
+  if (threadError) {
+    throw threadError;
+  }
+
+  if (![thread.initiator_id, thread.recipient_id].includes(profile.id)) {
+    throw new UserFacingError("You don't belong to this thread.", 400);
+  }
+
+  const { error: reportError } = await service.from("thread_message_reports").upsert(
+    {
+      thread_message_id: messageId,
+      user_id: profile.id,
+    },
+    {
+      onConflict: "thread_message_id,user_id",
+      ignoreDuplicates: false,
+    },
+  );
+
+  if (reportError) {
+    throw reportError;
+  }
+
+  const { count, error: countError } = await service
+    .from("thread_message_reports")
+    .select("*", { head: true, count: "exact" })
+    .eq("thread_message_id", messageId);
+
+  if (countError) {
+    throw countError;
+  }
+
+  const reportedCount = count ?? 0;
+  const shouldHide = reportedCount >= 3;
+  const { error: updateError } = await service
+    .from("thread_messages")
+    .update({
+      reported_count: reportedCount,
+      is_hidden: shouldHide,
+    })
+    .eq("id", messageId);
+
+  if (updateError) {
+    throw updateError;
+  }
+
+  return {
+    messageId,
+    reportedCount,
+    isHidden: shouldHide,
   };
 }
 
@@ -776,7 +1201,7 @@ export async function getDailyReminderRecipients(): Promise<DailyReminderRecipie
 
   const [{ data: users, error: usersError }, { data: recentAnswers, error: answersError }] =
     await Promise.all([
-      service.from("users").select("id, email, name"),
+      service.from("users").select("id, email, name, last_answered_at"),
       service
         .from("answers")
         .select("id, user_id, created_at")
@@ -796,6 +1221,7 @@ export async function getDailyReminderRecipients(): Promise<DailyReminderRecipie
   const yesterdayKey = getYesterdayKey();
   const answeredToday = new Set<string>();
   const yesterdayAnswerByUser = new Map<string, string>();
+  const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
 
   (recentAnswers ?? []).forEach((answer) => {
     if (isSameLocalDate(answer.created_at, todayKey)) {
@@ -838,5 +1264,9 @@ export async function getDailyReminderRecipients(): Promise<DailyReminderRecipie
       yesterdayResonanceCount: yesterdayAnswerByUser.has(user.id)
         ? resonanceCountByAnswerId[yesterdayAnswerByUser.get(user.id)!] ?? 0
         : 0,
+      missedThreeDays: Boolean(
+        user.last_answered_at &&
+          Date.now() - new Date(user.last_answered_at).getTime() > threeDaysMs,
+      ),
     }));
 }

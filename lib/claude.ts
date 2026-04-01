@@ -1,4 +1,16 @@
-const CLAUDE_MODEL = "claude-haiku-4-5-20251001";
+const HAIKU_MODEL = "claude-haiku-4-5-20251001";
+const SONNET_MODEL = "claude-sonnet-4-20250514";
+const SONNET_EMOTIONAL_KEYWORDS = [
+  "family",
+  "death",
+  "alone",
+  "afraid",
+  "failed",
+  "lost",
+  "hate myself",
+  "not enough",
+  "worthless",
+] as const;
 
 const SYSTEM_PROMPT = `
 You are a quiet, perceptive companion helping a university student discover who they are becoming.
@@ -32,6 +44,16 @@ function fallbackReflection(answerBody: string) {
   return "What comes through is someone trying to name a real shift before it slips away again. What part of this feels most unlike the version of you that first arrived here?";
 }
 
+function pickClaudeModel(answerBody: string) {
+  const normalized = answerBody.toLowerCase();
+  const wordCount = answerBody.trim().split(/\s+/).filter(Boolean).length;
+  const shouldUseSonnet =
+    wordCount > 150 ||
+    SONNET_EMOTIONAL_KEYWORDS.some((keyword) => normalized.includes(keyword));
+
+  return shouldUseSonnet ? SONNET_MODEL : HAIKU_MODEL;
+}
+
 export async function generateAiResponse({
   answerBody,
   questionBody,
@@ -53,7 +75,7 @@ export async function generateAiResponse({
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: CLAUDE_MODEL,
+      model: pickClaudeModel(answerBody),
       max_tokens: 300,
       system: SYSTEM_PROMPT,
       messages: [

@@ -1,3 +1,5 @@
+import type { CrisisResource } from "@/lib/safety";
+
 export type QuestionRecord = {
   id: string;
   body: string;
@@ -9,6 +11,9 @@ export type AppUser = {
   email: string;
   name: string | null;
   university: string;
+  current_streak?: number;
+  last_answered_at?: string | null;
+  welcome_seen_at?: string | null;
   created_at: string;
 };
 
@@ -22,6 +27,9 @@ export type AnswerRecord = {
   university: string;
   created_at: string;
   question?: QuestionRecord | null;
+  crisis?: boolean;
+  crisisResources?: CrisisResource[];
+  responseRating?: -1 | 1 | null;
 };
 
 export type FeedItem = {
@@ -29,7 +37,7 @@ export type FeedItem = {
   questionBody: string;
   body: string;
   aiResponse: string | null;
-  createdAt: string;
+  createdLabel: string;
   resonanceCount: number;
   hasResonated: boolean;
   pairResonanceCount: number;
@@ -45,6 +53,7 @@ export type QuestionState = {
 export type HomeSummary = {
   user: AppUser;
   greeting: string;
+  currentStreak: number;
   yesterdayResonanceCount: number;
   nextQuestion: QuestionRecord | null;
   feedPreview: FeedItem[];
@@ -55,6 +64,7 @@ export type DailyReminderRecipient = {
   email: string;
   firstName: string;
   yesterdayResonanceCount: number;
+  missedThreeDays: boolean;
 };
 
 export type ThreadPreviewItem = {
@@ -73,6 +83,7 @@ export type ThreadMessageItem = {
   body: string;
   createdAt: string;
   isMine: boolean;
+  isHidden?: boolean;
 };
 
 export type ThreadDetail = {

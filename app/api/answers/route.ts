@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { createAnswerForProfile } from "@/lib/data";
+import { UserFacingError } from "@/lib/safety";
 import { getViewerContext } from "@/lib/supabase-server";
 
 export async function POST(request: Request) {
@@ -30,14 +31,20 @@ export async function POST(request: Request) {
       aiResponse: payload.aiResponse,
     });
 
-    return NextResponse.json({ answer });
+    return NextResponse.json({
+      answer,
+      crisis: Boolean(answer.crisis),
+      resources: answer.crisisResources ?? [],
+    });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Unable to save your answer.";
     const status =
-      message.includes("already been answered") || message.includes("No questions remain")
-        ? 409
-        : 500;
+      error instanceof UserFacingError
+        ? error.statusCode
+        : message.includes("already been answered") || message.includes("No questions remain")
+          ? 409
+          : 500;
 
     return NextResponse.json({ error: message }, { status });
   }

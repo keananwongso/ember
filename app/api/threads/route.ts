@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { createThreadForProfile, getThreadsForProfile } from "@/lib/data";
+import { UserFacingError } from "@/lib/safety";
 import { getViewerContext } from "@/lib/supabase-server";
 
 export async function GET() {
@@ -40,7 +41,7 @@ export async function POST(request: Request) {
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to open a thread." },
-      { status: 500 },
+      { status: error instanceof UserFacingError ? error.statusCode : 500 },
     );
   }
 }

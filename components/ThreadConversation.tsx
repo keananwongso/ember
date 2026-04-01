@@ -25,6 +25,7 @@ export function ThreadConversation({
   const [error, setError] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [isRevealing, setIsRevealing] = useState(false);
+  const [activeReportId, setActiveReportId] = useState<string | null>(null);
 
   const sendMessage = async () => {
     setError("");
@@ -61,6 +62,36 @@ export function ThreadConversation({
       );
     } finally {
       setIsSending(false);
+    }
+  };
+
+  const reportMessage = async (messageId: string) => {
+    setError("");
+    setActiveReportId(messageId);
+
+    try {
+      const response = await fetch(`/api/thread-messages/${messageId}/report`, {
+        method: "POST",
+      });
+
+      const payload = (await response.json()) as {
+        error?: string;
+      };
+
+      if (!response.ok) {
+        throw new Error(payload.error ?? "Unable to report this message.");
+      }
+
+      setThread((current) => ({
+        ...current,
+        messages: current.messages.filter((message) => message.id !== messageId),
+      }));
+    } catch (caughtError) {
+      setError(
+        caughtError instanceof Error ? caughtError.message : "Unable to report this message.",
+      );
+    } finally {
+      setActiveReportId(null);
     }
   };
 
@@ -138,9 +169,21 @@ export function ThreadConversation({
                 }`}
               >
                 <p className="text-[0.76rem] leading-6">{message.body}</p>
-                <p className="mt-2 text-[0.58rem] uppercase tracking-[0.22em] text-[var(--text-muted)]">
-                  {formatStamp(message.createdAt)}
-                </p>
+                <div className="mt-2 flex items-center justify-between gap-3">
+                  <p className="text-[0.58rem] uppercase tracking-[0.22em] text-[var(--text-muted)]">
+                    {formatStamp(message.createdAt)}
+                  </p>
+                  {!message.isMine ? (
+                    <button
+                      type="button"
+                      className="text-[0.58rem] uppercase tracking-[0.22em] text-[var(--text-muted)] transition hover:text-[var(--accent)]"
+                      onClick={() => reportMessage(message.id)}
+                      disabled={activeReportId === message.id}
+                    >
+                      {activeReportId === message.id ? "Holding..." : "Report"}
+                    </button>
+                  ) : null}
+                </div>
               </div>
             ))
           )}
