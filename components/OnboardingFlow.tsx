@@ -640,7 +640,7 @@ export function OnboardingFlow() {
                     <input
                       value={email}
                       onChange={(event) => setEmail(event.target.value)}
-                      placeholder="your.name@ubc.ca"
+                      placeholder="your@email.com"
                       type="email"
                       className="ui-field rounded-full px-4 py-3 text-[0.78rem]"
                     />
